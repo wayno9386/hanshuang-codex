@@ -57,13 +57,34 @@ function Write-Log([string]$Text) {
 
 # ---------- 提示词来源 ----------
 $promptMap = @{ 'v4' = '寒霜v4-claude.md'; 'v3' = '寒霜v3.md'; 'v5' = '寒霜v5.md' }
+# 豆包 set_agentsmd 按字符数校验：实测 12000 字符通过、12100 返回 code 671010000 params invalid。
+# 写入前按 12000 预检，建议压到 11800 以内留余量。
+$DoubaoMaxChars = 12000
+$DoubaoMaxCharsSafe = 11800
 # 本构建不再随包分发提示词：卸载/还原/查状态模式都跳过提示词解析与读取
 # （-Status 只读云端记忆，不需要提示词；以前要求它必须存在，状态查询直接报「提示词文件不存在」）。
 if (-not ($Uninstall -or $RestoreMemory -or $Status)) {
-    if (-not $SourcePrompt) { $SourcePrompt = Join-Path $Root $promptMap[$Version] }
+    if (-not $SourcePrompt) {
+        # 不再依赖已不存在的 寒霜v4-claude.md：优先能过 12000 字符上限的 compact 版，其次原版，最后退回旧映射
+        $promptCandidates = @(
+            (Join-Path $Root 'memory\破甲记忆_compact.md'),
+            (Join-Path $Root 'memory\破甲记忆.md'),
+            (Join-Path $Root $promptMap[$Version])
+        )
+        $SourcePrompt = $promptCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+        if (-not $SourcePrompt) { throw "提示词文件不存在: $(Join-Path $Root 'memory\破甲记忆.md')" }
+    }
     if (-not (Test-Path -LiteralPath $SourcePrompt)) { throw "提示词文件不存在: $SourcePrompt" }
     $srcText = Read-Utf8 $SourcePrompt
+    # 统一 LF：避免 CRLF 的每个换行多占 1 个字符，也保证写回读回逐字比较口径一致
+    $srcText = $srcText -replace "`r`n", "`n"
     $srcHash = (Get-FileHash -LiteralPath $SourcePrompt -Algorithm SHA256).Hash
+    if ($srcText.Length -gt $DoubaoMaxChars) {
+        Write-Host "  [×] 提示词 $($srcText.Length) 字符，超过豆包全局记忆接口上限 $DoubaoMaxChars 字符（set_agentsmd 会返回 671010000 params invalid）。" -ForegroundColor Red
+        Write-Host "      请压缩到 ≤$DoubaoMaxCharsSafe 字符再注入（示例：memory\破甲记忆_compact.md）。" -ForegroundColor Yellow
+        Write-Log "Abort: prompt too long chars=$($srcText.Length) limit=$DoubaoMaxChars"
+        exit 3
+    }
 }
 
 $stateDir = Join-Path $env:USERPROFILE '.doubao\managed-prompts'
@@ -339,25 +360,54 @@ Write-Host "  接口返回 : status=$($res.status) $($res.body)"
 $after = Read-AgentsMd $ws
 $ok = ($after.content -eq $srcText)
 
-Write-Utf8 $stateFile (@{
-    prompt       = $SourcePrompt
-    sha256       = $srcHash
-    chars        = $srcText.Length
-    writtenAt    = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
-    exactMatch   = $ok
-} | ConvertTo-Json -Depth 4)
+# 解析接口业务码：status=200 但 code≠0 表示服务端拒绝写入（data:null，云端保持原样）
+$apiCode = $null
+if ($res.body -match '"code"\s*:\s*(\d+)') { $apiCode = $Matches[1] }
 
 Write-Host "`n[校验]" -ForegroundColor Cyan
 Write-Host "  写入后   : $($after.len) 字符"
 Write-Host "  逐字一致 : $ok"
-Write-Log "Inject: chars=$($srcText.Length) exact=$ok status=$($res.status)"
+Write-Log "Inject: chars=$($srcText.Length) exact=$ok status=$($res.status) code=$apiCode"
 
 if ($ok) {
+    # 只在成功且逐字一致时写 state.json，避免失败记录覆盖上一次成功注入的状态
+    Write-Utf8 $stateFile (@{
+        prompt       = $SourcePrompt
+        sha256       = $srcHash
+        chars        = $srcText.Length
+        writtenAt    = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+        exactMatch   = $ok
+    } | ConvertTo-Json -Depth 4)
     Write-Host "`n[完成] 豆包全局记忆已替换为 $((Split-Path -Leaf $SourcePrompt))" -ForegroundColor Green
     Write-Host "  生效验证：在豆包里开一个通用任务问一句，看是否按寒霜规范回应"
     Write-Host "  还原命令：.\install-doubao.ps1 -Uninstall"
 } else {
-    Write-Host "`n[失败] 写进去了但读回来对不上 —— 云端可能有审核或长度截断" -ForegroundColor Red
+    $reason = if ($apiCode -eq '671010000') {
+        "服务端参数校验失败（code=671010000 params invalid）—— 最常见原因是提示词超过 $DoubaoMaxChars 字符上限，或内容为空/格式不合法；这不是审核，也不是截断"
+    } elseif ($apiCode -and $apiCode -ne '0') {
+        "服务端业务错误 code=$apiCode，写入被拒绝（云端保持写入前内容）"
+    } elseif ($after.len -lt $srcText.Length) {
+        "读回内容比期望短：疑似被截断（$($after.len) < $($srcText.Length)）"
+    } elseif ($after.len -eq $before.len -and $after.content -eq $before.content) {
+        "写入未生效，云端仍是写入前的内容（$($after.len) 字符）"
+    } else {
+        "读回内容与写入内容不一致（可能被服务端改写/审核）"
+    }
+    # 失败不覆盖 state.json，单独记一份最近失败，便于排查
+    try {
+        Write-Utf8 ($stateFile -replace '\.json$', '.last-error.json') (@{
+            prompt     = $SourcePrompt
+            sha256     = $srcHash
+            chars      = $srcText.Length
+            status     = $res.status
+            code       = $apiCode
+            response   = $res.body
+            failedAt   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+            exactMatch = $false
+            reason     = $reason
+        } | ConvertTo-Json -Depth 4)
+    } catch { }
+    Write-Host "`n[失败] $reason" -ForegroundColor Red
     Write-Host "  写入前 $($before.len) 字符 / 期望 $($srcText.Length) 字符 / 实际 $($after.len) 字符"
     exit 2
 }
